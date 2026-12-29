@@ -57,6 +57,33 @@ async function ocrImageWithRetry(imagePath, lang = 'eng', attempts = env.OCR_RET
   return lastResult;
 }
 
+function createPageRenderer(collector) {
+  return (pageData) => pageData.getTextContent({ normalizeWhitespace: false, disableCombineTextItems: false }).then(content => {
+    let lastY;
+    let text = '';
+    for (const item of content.items) {
+      if (lastY === undefined || lastY === item.transform[5]) text += item.str;
+      else text += '\n' + item.str;
+      lastY = item.transform[5];
+    }
+    collector.push(text);
+    return text;
+  });
+}
+
+async function extractPdfPages(filePath) {
+  let pages = [];
+  for (let attempt = 0; attempt < 2; attempt++) {
+    pages = [];
+    try {
+      const buffer = fs.readFileSync(filePath);
+      const data = await pdfParse(buffer, { pagerender: createPageRenderer(pages) });
+      return { text: data.text || '', pageTexts: pages, totalPages: data.numpages || pages.length };
+    } catch (e) {}
+  }
+  return { text: '', pageTexts: [], totalPages: 0 };
+}
+
 async function extractPDFText(filePath) {
   let embeddedText = '';
   let pageTexts = [];
@@ -64,9 +91,10 @@ async function extractPDFText(filePath) {
   let isScanned = false;
   let ocrConfidence = 0;
   let totalPages = 0;
+  const collectedPages = [];
   try {
     const dataBuffer = fs.readFileSync(filePath);
-    const data = await pdfParse(dataBuffer);
+    const data = await pdfParse(dataBuffer, { pagerender: createPageRenderer(collectedPages) });
     embeddedText = data.text || '';
     totalPages = data.numpages || 0;
     if (embeddedText && embeddedText.trim().length > 50) {
@@ -75,7 +103,7 @@ async function extractPDFText(filePath) {
         const devanagariCount = (embeddedText.match(/[\u0900-\u097F]/g) || []).length;
         const asciiCount = (embeddedText.match(/[a-zA-Z]/g) || []).length;
         if ((devanagariCount + asciiCount) / (embeddedText.length || 1) > 0.4) {
-          pageTexts = [embeddedText];
+          pageTexts = collectedPages.length > 0 ? collectedPages : [embeddedText];
           return { text: embeddedText, pageTexts, ocrApplied: false, isScanned: false, ocrConfidence: 85, totalPages };
         }
       }
@@ -101,7 +129,8 @@ async function extractPDFText(filePath) {
                   }
                 }
               }
-              if (pageText.trim()) { pages.push(pageText.trim()); text += pageText + ' '; }
+              pages.push(pageText.trim());
+              if (pageText.trim()) text += pageText + ' ';
             }
           }
         } catch (e) {}
@@ -115,12 +144,14 @@ async function extractPDFText(filePath) {
     }
   } catch (e) {}
   try {
-    const { stdout } = await exec(`pdftotext -layout -nopgbrk "${filePath}" -`);
+    const { stdout } = await exec(`pdftotext -layout "${filePath}" -`);
     if (stdout && stdout.trim().length > 20) {
       const words = stdout.split(/\s+/).filter(w => w.length > 2);
       if (words.length > 5) {
-        pageTexts = [stdout];
-        return { text: stdout, pageTexts, ocrApplied: false, isScanned: false, ocrConfidence: 85, totalPages: totalPages || 1 };
+        const splitPages = stdout.split('\f');
+        if (splitPages.length > 1 && splitPages[splitPages.length - 1].trim() === '') splitPages.pop();
+        pageTexts = splitPages.map(p => p.trim());
+        return { text: stdout.replace(/\f/g, ' '), pageTexts, ocrApplied: false, isScanned: false, ocrConfidence: 85, totalPages: totalPages || pageTexts.length || 1 };
       }
     }
   } catch (e) {}
@@ -136,30 +167,32 @@ async function extractPDFText(filePath) {
       let pageCount = 0;
       for (const pageFile of pageFiles) {
         const pagePath = path.join(tempPdfDir, pageFile);
+        let pageOcrText = '';
         try {
           const processedPath = await preprocessImage(pagePath);
           const result = await ocrImageWithRetry(processedPath, 'hi+eng', 3);
           if (result.text && result.text.length > 10) {
             combinedText += result.text + ' ';
-            pageTextsOcr.push(result.text);
+            pageOcrText = result.text;
             totalConfidence += result.confidence;
             pageCount++;
           }
           if (processedPath !== pagePath && fs.existsSync(processedPath)) fs.unlinkSync(processedPath);
         } catch (e) {}
+        pageTextsOcr.push(pageOcrText);
         if (fs.existsSync(pagePath)) fs.unlinkSync(pagePath);
       }
       if (fs.existsSync(tempPdfDir)) fs.rmdirSync(tempPdfDir, { recursive: true });
       if (combinedText.trim()) {
         ocrApplied = true; isScanned = true;
         ocrConfidence = pageCount > 0 ? totalConfidence / pageCount : 60;
-        return { text: combinedText.trim(), pageTexts: pageTextsOcr, ocrApplied, isScanned, ocrConfidence, totalPages: pageCount };
+        return { text: combinedText.trim(), pageTexts: pageTextsOcr, ocrApplied, isScanned, ocrConfidence, totalPages: pageFiles.length };
       }
     }
     if (fs.existsSync(tempPdfDir)) fs.rmdirSync(tempPdfDir, { recursive: true });
   } catch (e) {}
   if (embeddedText && embeddedText.trim()) {
-    return { text: embeddedText, pageTexts: [embeddedText], ocrApplied: false, isScanned: false, ocrConfidence: 70, totalPages: totalPages || 1 };
+    return { text: embeddedText, pageTexts: collectedPages.length > 0 ? collectedPages : [embeddedText], ocrApplied: false, isScanned: false, ocrConfidence: 70, totalPages: totalPages || 1 };
   }
   return { text: '', pageTexts: [], ocrApplied: false, isScanned: true, ocrConfidence: 0, totalPages: totalPages || 0 };
 }
@@ -284,6 +317,7 @@ module.exports = {
   ocrImage,
   ocrImageWithRetry,
   extractPDFText,
+  extractPdfPages,
   extractImageText,
   extractWordText,
   extractExcelText,

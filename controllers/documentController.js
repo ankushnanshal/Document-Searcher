@@ -31,12 +31,27 @@ const {
   detectLanguage,
   romanizeHindi,
   getUniqueWords,
-  generateEnglishSearchVariants
+  generateEnglishSearchVariants,
+  preprocessQuery,
+  tokenize,
+  filterStopWords
 } = require("../utils/textUtils");
+const {
+  foldText,
+  normalizeWhitespace,
+  escapeRegExp,
+  stemToken,
+  analyzeChunk,
+  buildHighlightTerms,
+  mergeAdjacentMatches,
+  dedupeMatches,
+  locatePage,
+  buildExcerpt
+} = require("../utils/passageUtils");
 const { generateEmbedding } = require("../utils/aiUtils");
-const { chunkText, embedDocumentChunks, buildIndexedDocument } = require("../services/indexingService");
-const { extractFileContent } = require("../services/extractionService");
-const { enhancedHybridSearch } = require("../services/searchService");
+const { chunkDocument, embedDocumentChunks, buildIndexedDocument } = require("../services/indexingService");
+const { extractFileContent, extractPdfPages } = require("../services/extractionService");
+const { enhancedHybridSearch, fallbackSearch } = require("../services/searchService");
 
 async function uploadDocument(req, res) {
   try {
@@ -129,7 +144,7 @@ async function uploadDocument(req, res) {
     const newDoc = new Document(docData);
     await newDoc.save();
     const textToChunk = (extractedText || docData.textContent || finalTitle);
-    const textChunks = chunkText(textToChunk);
+    const textChunks = chunkDocument(textToChunk, newDoc.pageTexts, newDoc.fileType, newDoc.pageCount);
     if (textChunks.length > 0) {
       const metadata = {
         pageNumber: 0, title: finalTitle, category: category || "General",
@@ -323,7 +338,7 @@ async function publishDocument(req, res) {
       { $set: { "metadata.status": doc.status } }
     );
     const textToChunk = (doc.extractedText || doc.textContent || doc.title);
-    const textChunks = chunkText(textToChunk);
+    const textChunks = chunkDocument(textToChunk, doc.pageTexts, doc.fileType, doc.pageCount);
     if (textChunks.length > 0) {
       const existingChunks = await Chunk.find({ documentId: doc._id });
       if (existingChunks.length === 0) {
@@ -429,7 +444,7 @@ async function updateDraft(req, res) {
     doc.textContent = `${doc.title} ${doc.extractedText || ''} ${metaBlob}`.trim();
     await doc.save();
     await Chunk.deleteMany({ documentId: doc._id });
-    const textChunks = chunkText(doc.extractedText || doc.textContent || doc.title);
+    const textChunks = chunkDocument(doc.extractedText || doc.textContent || doc.title, doc.pageTexts, doc.fileType, doc.pageCount);
     if (textChunks.length > 0) {
       const metadata = {
         pageNumber: 0, title: doc.title, category: doc.category,
@@ -508,6 +523,327 @@ async function searchDocuments(req, res) {
   } catch (error) {
     res.status(500).json({ message: "Search failed", error: error.message });
   }
+}
+
+const PASSAGE_SCAN_LIMIT = parseInt(process.env.PASSAGE_SCAN_LIMIT) || 20000;
+const PASSAGE_MAX_DOCS = 50;
+const PASSAGE_MAX_MATCHES = 5;
+const PASSAGE_CANDIDATE_MATCHES = 8;
+const PASSAGE_SEMANTIC_FLOOR = 0.6;
+const PASSAGE_MIN_SCORE = 0.25;
+const PASSAGE_RELATIVE_CUTOFF = 0.35;
+const PASSAGE_CHUNK_FIELDS = "documentId chunkIndex text pageNumber startOffset endOffset embedding";
+const pageExtractionAttempted = new Set();
+
+function isPdfDocument(doc) {
+  return /pdf/i.test(doc.fileType || "") || /\.pdf$/i.test(doc.storageName || "");
+}
+
+function resolveDocumentFileUrl(req, doc) {
+  if (doc.storageName) {
+    const localPath = path.join(env.uploadDir, doc.storageName);
+    if (fs.existsSync(localPath)) {
+      return `${req.protocol}://${req.get("host")}/uploads/documents/${encodeURIComponent(doc.storageName)}`;
+    }
+  }
+  return doc.fileUrl || "";
+}
+
+async function fetchKeywordChunks(docIds, rawQuery, queryTokens) {
+  const byId = new Map();
+  try {
+    const textHits = await Chunk.find(
+      { documentId: { $in: docIds }, $text: { $search: rawQuery } },
+      { score: { $meta: "textScore" } }
+    ).select(PASSAGE_CHUNK_FIELDS).sort({ score: { $meta: "textScore" } }).limit(400).lean();
+    textHits.forEach(chunk => byId.set(String(chunk._id), chunk));
+  } catch (e) {}
+  const patterns = queryTokens
+    .filter(token => token.length >= 3)
+    .map(token => ({ text: { $regex: escapeRegExp(stemToken(token)), $options: "i" } }));
+  if (patterns.length > 0 && byId.size < 100) {
+    try {
+      const regexHits = await Chunk.find({ documentId: { $in: docIds }, $or: patterns })
+        .select(PASSAGE_CHUNK_FIELDS).limit(400).lean();
+      regexHits.forEach(chunk => { if (!byId.has(String(chunk._id))) byId.set(String(chunk._id), chunk); });
+    } catch (e) {}
+  }
+  return Array.from(byId.values());
+}
+
+async function fetchSemanticChunks(docIds, queryEmbedding) {
+  const pool = [];
+  if (!queryEmbedding || queryEmbedding.length === 0) return pool;
+  const cursor = Chunk.find({ documentId: { $in: docIds } })
+    .select(PASSAGE_CHUNK_FIELDS).limit(PASSAGE_SCAN_LIMIT).lean().cursor();
+  for await (const chunk of cursor) {
+    const similarity = cosineSimilarity(queryEmbedding, chunk.embedding || []);
+    if (similarity >= PASSAGE_SEMANTIC_FLOOR) {
+      chunk.embedding = undefined;
+      pool.push({ chunk, similarity });
+      if (pool.length > 800) {
+        pool.sort((a, b) => b.similarity - a.similarity);
+        pool.length = 400;
+      }
+    }
+  }
+  pool.sort((a, b) => b.similarity - a.similarity);
+  return pool.slice(0, 400);
+}
+
+async function fetchUnindexedPassages(docIds, queryTokens, queryStems, foldedQuery) {
+  let indexedIds;
+  try {
+    const distinctIds = await Chunk.distinct("documentId", { documentId: { $in: docIds } });
+    indexedIds = new Set(distinctIds.map(String));
+  } catch (e) {
+    indexedIds = new Set();
+  }
+  const unindexed = docIds.filter(id => !indexedIds.has(String(id)));
+  if (unindexed.length === 0) return [];
+  const patterns = queryTokens
+    .filter(token => token.length >= 3)
+    .map(token => ({ extractedText: { $regex: escapeRegExp(stemToken(token)), $options: "i" } }));
+  if (patterns.length === 0) return [];
+  const docs = await Document.find({ _id: { $in: unindexed }, $or: patterns })
+    .select("extractedText pageTexts fileType pageCount")
+    .limit(60)
+    .lean();
+  const out = [];
+  for (const d of docs) {
+    const chunks = chunkDocument(d.extractedText || "", d.pageTexts, d.fileType, d.pageCount);
+    for (const c of chunks) {
+      const { coverage } = analyzeChunk(c.text, queryTokens, queryStems);
+      if (coverage === 0) continue;
+      const phraseBonus = queryTokens.length >= 2 && foldText(c.text).includes(foldedQuery) ? 0.12 : 0;
+      const score = Math.min(1, coverage * 0.8 + phraseBonus);
+      if (score < PASSAGE_MIN_SCORE) continue;
+      out.push({
+        chunkId: `${d._id}-${c.index}`,
+        documentId: String(d._id),
+        chunkIndex: c.index,
+        pageNumber: c.pageNumber || 0,
+        startOffset: c.startOffset || 0,
+        text: normalizeWhitespace(c.text),
+        score
+      });
+    }
+  }
+  return out;
+}
+
+async function resolveMatchPages(doc, matches, terms) {
+  const unresolved = matches.filter(m => !m.pageNumber);
+  if (unresolved.length === 0) return;
+  const stored = await Document.findById(doc._id).select("pageTexts").lean();
+  let pages = (stored && Array.isArray(stored.pageTexts)) ? stored.pageTexts : [];
+  const key = String(doc._id);
+  if (pages.length <= 1 && isPdfDocument(doc) && doc.storageName && !pageExtractionAttempted.has(key)) {
+    pageExtractionAttempted.add(key);
+    const filePath = path.join(env.uploadDir, doc.storageName);
+    if (fs.existsSync(filePath)) {
+      const extracted = await extractPdfPages(filePath);
+      if (extracted.pageTexts.some(p => p && p.trim())) {
+        pages = extracted.pageTexts;
+        await Document.updateOne({ _id: doc._id }, { $set: { pageTexts: pages } });
+      }
+    }
+  }
+  if (pages.length <= 1) {
+    if (pages.length === 1 && Number(doc.pageCount || 1) <= 1 && /pdf|image/i.test(doc.fileType || "")) {
+      unresolved.forEach(m => { m.pageNumber = 1; });
+    }
+    return;
+  }
+  const foldedPages = pages.map(foldText);
+  unresolved.forEach(m => { m.pageNumber = locatePage(m.text, foldedPages, terms); });
+}
+
+async function searchPassages(req, res) {
+  try {
+    const { q, category, branch, semester, year, limit, department, status } = req.query;
+    if (!q || q.trim() === "") {
+      return res.status(400).json({ message: "Search query is required." });
+    }
+
+    const staff = isFaculty(req.user);
+    const docFilter = {};
+    if (category) docFilter.category = category;
+    if (semester) docFilter.semester = semester;
+    if (year) docFilter.year = year;
+
+    if (!staff) {
+      docFilter.status = "published";
+    } else if (status && ["draft", "published", "pending_approval"].includes(status)) {
+      if (status === "draft" && !canManageDrafts(req.user)) {
+        return res.status(403).json({ message: "Access denied. Insufficient permissions for drafts." });
+      }
+      docFilter.status = status;
+    } else {
+      docFilter.$or = [
+        { status: "published" },
+        { status: { $exists: false } },
+        { status: null },
+        { status: "" }
+      ];
+    }
+
+    const resultLimit = Math.min(parseInt(limit) || 20, PASSAGE_MAX_DOCS);
+
+    const applyUserFilters = (docs) => {
+      let out = docs;
+      if (isCollegeWideRole(req.user)) {
+        if (department && department !== "all") out = out.filter(d => d.department === department);
+        if (branch && branch !== "all" && branch !== "All Branches") {
+          out = out.filter(d => d.branch === branch || d.branch === "All Branches" || !d.branch);
+        }
+      } else if (req.user.department === DEPARTMENTS.CSE) {
+        if (branch && branch !== "all" && branch !== "All Branches") {
+          out = out.filter(d => d.branch === branch || d.branch === "All Branches" || !d.branch);
+        }
+      }
+      return out;
+    };
+
+    let accessibleDocs = await Document.find(docFilter)
+      .select("title category department branch semester year session fileUrl fileType storageName uploadedByName pageCount status")
+      .lean();
+    accessibleDocs = accessibleDocs.filter(doc =>
+      userCanAccessResource(req.user, doc) && userCanAccessBranch(req.user, doc.branch, doc.department)
+    );
+    accessibleDocs = applyUserFilters(accessibleDocs);
+    if (accessibleDocs.length === 0) return res.status(200).json([]);
+
+    const docMap = new Map(accessibleDocs.map(d => [String(d._id), d]));
+    const docIds = accessibleDocs.map(d => d._id);
+
+    const processedQuery = preprocessQuery(q.trim());
+    const queryTokens = Array.from(new Set(filterStopWords(tokenize(processedQuery)))).filter(t => t.length > 0);
+    if (queryTokens.length === 0) return res.status(200).json([]);
+    const queryStems = queryTokens.map(stemToken);
+    const foldedQuery = foldText(queryTokens.join(" "));
+    const highlightTerms = buildHighlightTerms(queryTokens, queryStems);
+
+    const queryEmbedding = await generateEmbedding(processedQuery);
+    const [semanticPool, keywordChunks] = await Promise.all([
+      fetchSemanticChunks(docIds, queryEmbedding),
+      fetchKeywordChunks(docIds, processedQuery, queryTokens)
+    ]);
+
+    const candidates = new Map();
+    for (const { chunk, similarity } of semanticPool) candidates.set(String(chunk._id), { chunk, similarity });
+    for (const chunk of keywordChunks) {
+      const id = String(chunk._id);
+      if (candidates.has(id)) continue;
+      const similarity = queryEmbedding && queryEmbedding.length > 0
+        ? cosineSimilarity(queryEmbedding, chunk.embedding || [])
+        : 0;
+      chunk.embedding = undefined;
+      candidates.set(id, { chunk, similarity });
+    }
+
+    const titleStemCache = new Map();
+    const scored = [];
+    for (const { chunk, similarity } of candidates.values()) {
+      const doc = docMap.get(String(chunk.documentId));
+      if (!doc) continue;
+      const { coverage } = analyzeChunk(chunk.text, queryTokens, queryStems);
+      const semanticNorm = Math.max(0, Math.min(1, (similarity - 0.55) / 0.3));
+      if (coverage === 0 && similarity < PASSAGE_SEMANTIC_FLOOR) continue;
+      let titleBonus = 0;
+      if (!titleStemCache.has(String(doc._id))) {
+        titleStemCache.set(String(doc._id), new Set(tokenize(doc.title || "").map(stemToken)));
+      }
+      const titleStems = titleStemCache.get(String(doc._id));
+      const titleHits = queryStems.filter(s => titleStems.has(s)).length;
+      titleBonus = (titleHits / queryStems.length) * 0.08;
+      const phraseBonus = queryTokens.length >= 2 && foldText(chunk.text).includes(foldedQuery) ? 0.12 : 0;
+      const score = Math.min(1, coverage * 0.55 + semanticNorm * 0.4 + phraseBonus + titleBonus);
+      if (score < PASSAGE_MIN_SCORE) continue;
+      scored.push({
+        chunkId: chunk._id,
+        documentId: String(chunk.documentId),
+        chunkIndex: chunk.chunkIndex || 0,
+        pageNumber: chunk.pageNumber || 0,
+        startOffset: chunk.startOffset || 0,
+        text: normalizeWhitespace(chunk.text),
+        score
+      });
+    }
+
+    const unindexedMatches = await fetchUnindexedPassages(docIds, queryTokens, queryStems, foldedQuery);
+    unindexedMatches.forEach(m => scored.push(m));
+
+    if (scored.length === 0) return res.status(200).json([]);
+    scored.sort((a, b) => b.score - a.score);
+    const cutoff = Math.max(PASSAGE_MIN_SCORE, scored[0].score * PASSAGE_RELATIVE_CUTOFF);
+    const relevant = scored.filter(m => m.score >= cutoff);
+
+    const byDocument = new Map();
+    for (const match of relevant) {
+      if (!byDocument.has(match.documentId)) byDocument.set(match.documentId, []);
+      byDocument.get(match.documentId).push(match);
+    }
+
+    const rankedDocs = Array.from(byDocument.entries())
+      .map(([docId, matches]) => ({ docId, matches, best: matches[0].score }))
+      .sort((a, b) => b.best - a.best)
+      .slice(0, resultLimit);
+
+    const finalResults = [];
+    for (const { docId, matches } of rankedDocs) {
+      const doc = docMap.get(docId);
+      if (!doc) continue;
+      const unique = dedupeMatches(matches).slice(0, PASSAGE_CANDIDATE_MATCHES);
+      await resolveMatchPages(doc, unique, highlightTerms);
+      const merged = mergeAdjacentMatches(unique)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, PASSAGE_MAX_MATCHES);
+      const fileUrl = resolveDocumentFileUrl(req, doc);
+      const isPdf = isPdfDocument(doc);
+      finalResults.push({
+        documentId: doc._id,
+        title: doc.title,
+        category: doc.category,
+        department: doc.department,
+        branch: doc.branch,
+        semester: doc.semester,
+        year: doc.year,
+        session: doc.session || doc.year,
+        uploadedByName: doc.uploadedByName || "",
+        fileName: doc.storageName,
+        fileUrl,
+        fileType: doc.fileType || "",
+        isPdf,
+        pageCount: doc.pageCount || 0,
+        relevance: Math.round(merged[0].score * 100),
+        matchCount: merged.length,
+        matches: merged.map(m => ({
+          chunkId: m.chunkId,
+          pageNumber: m.pageNumber,
+          startOffset: m.startOffset,
+          text: buildExcerpt(m.text, highlightTerms),
+          matchScore: Math.round(m.score * 100),
+          matchedTerms: highlightTerms,
+          pageUrl: fileUrl && isPdf && m.pageNumber > 0 ? `${fileUrl}#page=${m.pageNumber}` : fileUrl
+        }))
+      });
+    }
+
+    res.status(200).json(finalResults);
+  } catch (error) {
+    console.error("Passage search error:", error);
+    res.status(500).json({ message: "Passage search failed", error: error.message });
+  }
+}
+
+function cosineSimilarity(vecA, vecB) {
+  if (!vecA || !vecB || vecA.length === 0 || vecB.length === 0) return 0;
+  const dotProduct = vecA.reduce((sum, val, i) => sum + val * (vecB[i] || 0), 0);
+  const normA = Math.sqrt(vecA.reduce((sum, val) => sum + val * val, 0));
+  const normB = Math.sqrt(vecB.reduce((sum, val) => sum + val * val, 0));
+  if (normA === 0 || normB === 0) return 0;
+  return dotProduct / (normA * normB);
 }
 
 async function debugDocuments(req, res) {
@@ -611,7 +947,7 @@ async function updateDocument(req, res) {
     doc.textContent = `${doc.title} ${doc.extractedText || ''} ${metaBlob}`.trim();
     await doc.save();
     await Chunk.deleteMany({ documentId: doc._id });
-    const textChunks = chunkText(doc.extractedText || doc.textContent || doc.title);
+    const textChunks = chunkDocument(doc.extractedText || doc.textContent || doc.title, doc.pageTexts, doc.fileType, doc.pageCount);
     if (textChunks.length > 0) {
       const metadata = {
         pageNumber: 0, title: doc.title, category: doc.category,
@@ -705,7 +1041,7 @@ async function reindexDocuments(req, res) {
               doc.processingStatus = "completed";
               await doc.save();
               reindexedCount++;
-              const textChunks = chunkText(result.text || doc.textContent || doc.title);
+              const textChunks = chunkDocument(result.text || doc.textContent || doc.title, doc.pageTexts, doc.fileType, doc.pageCount);
               if (textChunks.length > 0) {
                 const metadata = {
                   pageNumber: 0, title: doc.title, category: doc.category,
@@ -741,6 +1077,7 @@ module.exports = {
   getDraft,
   updateDraft,
   searchDocuments,
+  searchPassages,
   debugDocuments,
   getDocument,
   updateDocument,

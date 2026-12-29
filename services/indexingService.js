@@ -9,11 +9,28 @@ const {
 } = require("../utils/textUtils");
 const env = require("../config/env");
 
+function splitOversizedSentence(sentence, chunkSize) {
+  if (sentence.length <= chunkSize) return [sentence];
+  const words = sentence.split(/\s+/);
+  const parts = [];
+  let current = "";
+  for (const word of words) {
+    if (current && current.length + word.length + 1 > chunkSize) {
+      parts.push(current);
+      current = word;
+    } else {
+      current += (current ? " " : "") + word;
+    }
+  }
+  if (current) parts.push(current);
+  return parts;
+}
+
 function chunkText(text, chunkSize = env.CHUNK_SIZE, overlap = env.CHUNK_OVERLAP) {
   if (!text || text.length < env.MIN_CHUNK_LENGTH) {
     return text.length > 0 ? [{ text: text.substring(0, 500), index: 0 }] : [];
   }
-  const sentences = text.split(/(?<=[.!?])\s+/);
+  const sentences = text.split(/(?<=[.!?])\s+/).flatMap(sentence => splitOversizedSentence(sentence, chunkSize));
   const chunks = [];
   let currentChunk = "";
   let chunkIndex = 0;
@@ -39,6 +56,31 @@ function chunkText(text, chunkSize = env.CHUNK_SIZE, overlap = env.CHUNK_OVERLAP
   return chunks;
 }
 
+function chunkDocument(text, pageTexts, fileType, pageCount) {
+  const pages = Array.from(pageTexts || []).map(page => String(page || "").replace(/\s+/g, " ").trim());
+  const isPagedType = /pdf|image/i.test(String(fileType || ""));
+  const isPaged = pages.length > 1 || (pages.length === 1 && isPagedType && Number(pageCount || 1) <= 1);
+  if (!isPaged || !pages.some(page => page.length > 0)) {
+    return chunkText(text || "").map(chunk => ({ ...chunk, pageNumber: 0 }));
+  }
+  const result = [];
+  let index = 0;
+  pages.forEach((pageText, pageIdx) => {
+    if (!pageText) return;
+    for (const chunk of chunkText(pageText)) {
+      const start = pageText.indexOf(chunk.text.slice(0, 60));
+      result.push({
+        text: chunk.text,
+        index: index++,
+        pageNumber: pageIdx + 1,
+        startOffset: start >= 0 ? start : 0,
+        endOffset: start >= 0 ? start + chunk.text.length : 0
+      });
+    }
+  });
+  return result;
+}
+
 async function embedDocumentChunks(document, chunks, metadata) {
   const embeddedChunks = [];
   for (const chunk of chunks) {
@@ -53,7 +95,9 @@ async function embedDocumentChunks(document, chunks, metadata) {
         text: textToEmbed,
         textHindi: hindiText,
         textRomanized: romanizedText,
-        pageNumber: metadata.pageNumber || 0,
+        pageNumber: chunk.pageNumber || metadata.pageNumber || 0,
+        startOffset: chunk.startOffset || 0,
+        endOffset: chunk.endOffset || 0,
         embedding: embedding,
         metadata: {
           title: document.title || metadata.title || "",
@@ -134,4 +178,4 @@ function buildIndexedDocument(title, extractedText, fileUrl, fileType, uploadedB
   };
 }
 
-module.exports = { chunkText, embedDocumentChunks, buildIndexedDocument };
+module.exports = { chunkText, chunkDocument, embedDocumentChunks, buildIndexedDocument };

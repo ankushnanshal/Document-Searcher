@@ -13,6 +13,7 @@ const {
   getDraft,
   updateDraft,
   searchDocuments,
+  searchPassages,
   debugDocuments,
   getDocument,
   updateDocument,
@@ -30,6 +31,7 @@ router.delete("/draft/:id", authenticateToken, requireFaculty, deleteDraft);
 router.get("/draft/:id", authenticateToken, requireFaculty, getDraft);
 router.put("/draft/:id", authenticateToken, requireFaculty, updateDraft);
 router.get("/search", authenticateToken, searchDocuments);
+router.get("/search-passages", authenticateToken, searchPassages);
 router.get("/debug", authenticateToken, requireAdmin, debugDocuments);
 router.post("/reindex", authenticateToken, requireAdmin, reindexDocuments);
 router.get("/:id", authenticateToken, getDocument);

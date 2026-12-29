@@ -163,30 +163,59 @@ function escapeHubHtml(str) {
     return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
-function highlightHubSnippet(text, query) {
-    if (!text) return '—';
-    const safe = escapeHubHtml(text);
-    if (!query || !query.trim()) {
-        return safe.substring(0, 400) + (safe.length > 400 ? '…' : '');
-    }
-    const lower = safe.toLowerCase();
-    const q = query.toLowerCase().trim();
-    const idx = lower.indexOf(q);
-    let start = 0;
-    let end = Math.min(safe.length, 400);
-    if (idx !== -1) {
-        start = Math.max(0, idx - 120);
-        end = Math.min(safe.length, idx + q.length + 240);
-    }
-    let snippet = safe.substring(start, end);
-    if (start > 0) snippet = '… ' + snippet;
-    if (end < safe.length) snippet = snippet + ' …';
-    const escapedQuery = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+function escapeHubRegex(str) {
+    return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function getHubTerms(match, query) {
+    if (match && Array.isArray(match.matchedTerms) && match.matchedTerms.length > 0) return match.matchedTerms;
+    return String(query || '').split(/\s+/).filter(t => t.length > 2);
+}
+
+function highlightHubText(text, terms) {
+    const source = String(text || '');
+    const clean = Array.from(new Set((terms || []).map(t => String(t || '').trim()).filter(t => t.length > 1)))
+        .sort((a, b) => b.length - a.length);
+    if (clean.length === 0) return escapeHubHtml(source);
+    const parts = clean.map(t => {
+        const escaped = escapeHubRegex(t);
+        return /^[A-Za-z0-9]+$/.test(t) ? `\\b${escaped}[A-Za-z0-9]*` : escaped;
+    });
+    let re;
     try {
-        const re = new RegExp(`(${escapedQuery})`, 'gi');
-        snippet = snippet.replace(re, '<mark>$1</mark>');
-    } catch (e) {}
-    return snippet;
+        re = new RegExp(`(${parts.join('|')})`, 'gi');
+    } catch (e) {
+        return escapeHubHtml(source);
+    }
+    let out = '';
+    let last = 0;
+    let m;
+    while ((m = re.exec(source)) !== null) {
+        if (m[0].length === 0) {
+            re.lastIndex++;
+            continue;
+        }
+        out += escapeHubHtml(source.slice(last, m.index)) + '<mark>' + escapeHubHtml(m[0]) + '</mark>';
+        last = m.index + m[0].length;
+    }
+    return out + escapeHubHtml(source.slice(last));
+}
+
+function getHubPageLabel(match) {
+    return match && match.pageNumber > 0 ? `Page ${match.pageNumber}` : 'Page not available';
+}
+
+function getHubPageUrl(docGroup, match) {
+    if (match && match.pageUrl) return match.pageUrl;
+    return docGroup.fileUrl || '';
+}
+
+function openHubOriginal(url) {
+    if (!url) {
+        showNotification("The original document is not available.", "error");
+        return;
+    }
+    window.open(url, '_blank', 'noopener');
 }
 
 function showSearchHub() {
@@ -230,13 +259,13 @@ async function runHubSearch(query) {
 
     const isFiltered = category !== 'all' || department !== 'all' || branch !== 'all' || semester !== 'all' || session !== 'all';
 
-    if (!query.trim() && !isFiltered) {
+    if (!query.trim()) {
         if (hubResultsList) {
             hubResultsList.innerHTML = `
                 <div class="hub-empty-state">
                     <i class="fa-solid fa-magnifying-glass" style="font-size: 3rem; opacity: 0.3;"></i>
                     <h3>Start Searching</h3>
-                    <p>Type a query above, or use the filters on the left.</p>
+                    <p>Type a question or keywords above. The filters on the left narrow down where to look.</p>
                 </div>`;
         }
         if (hubResultsCount) hubResultsCount.textContent = `0 matches`;
@@ -248,7 +277,7 @@ async function runHubSearch(query) {
     hubResultsList.innerHTML = '<div class="hub-empty-state"><i class="fa-solid fa-spinner fa-spin" style="font-size:2rem;opacity:0.5;"></i><p style="margin-top:12px;">Searching...</p></div>';
     if (hubContentViewer) hubContentViewer.classList.add('hidden');
 
-    let url = `${API_URL}/documents/search?q=${encodeURIComponent(query)}&limit=60`;
+    let url = `${API_URL}/documents/search-passages?q=${encodeURIComponent(query)}&limit=60`;
     if (category !== 'all') url += `&category=${encodeURIComponent(category)}`;
     if (department !== 'all') url += `&department=${encodeURIComponent(department)}`;
     if (branch !== 'all') url += `&branch=${encodeURIComponent(branch)}`;
@@ -257,12 +286,19 @@ async function runHubSearch(query) {
 
     try {
         const response = await fetch(url, { headers: { 'Authorization': `Bearer ${authToken}` } });
-        if (!response.ok) throw new Error("Search failed");
+        if (!response.ok) {
+            let failMessage = "Search failed";
+            try {
+                const errBody = await response.json();
+                if (errBody && errBody.message) failMessage = errBody.message + (errBody.error ? ` (${errBody.error})` : '');
+            } catch (e) {}
+            throw new Error(failMessage);
+        }
         let docs = await response.json();
         if (!Array.isArray(docs)) docs = docs.docs || [];
-        docs = docs.filter(doc => userCanAccessResource(doc) && userCanAccessBranch(doc.branch, doc.department));
         
-        if (hubResultsCount) hubResultsCount.textContent = `${docs.length} match${docs.length !== 1 ? 'es' : ''}`;
+        const passageTotal = docs.reduce((sum, d) => sum + (Array.isArray(d.matches) ? d.matches.length : 0), 0);
+        if (hubResultsCount) hubResultsCount.textContent = `${docs.length} document${docs.length !== 1 ? 's' : ''} · ${passageTotal} match${passageTotal !== 1 ? 'es' : ''}`;
         if (hubResultsTitle) hubResultsTitle.textContent = query.trim() ? `Results for "${escapeHubHtml(query.trim())}"` : 'Filtered Documents';
         renderHubResults(docs, query);
     } catch (err) {
@@ -274,72 +310,90 @@ function renderHubResults(docs, query) {
     if (!hubResultsList) return;
     hubActiveCardEl = null;
     if (!docs || docs.length === 0) {
-        hubResultsList.innerHTML = '<div class="hub-empty-state"><i class="fa-solid fa-folder-open" style="font-size:2.5rem;opacity:0.4;"></i><h3>No matches found</h3><p>Try a different keyword, or reset the filters on the left.</p></div>';
+        hubResultsList.innerHTML = '<div class="hub-empty-state"><i class="fa-solid fa-folder-open" style="font-size:2.5rem;opacity:0.4;"></i><h3>No relevant passages found</h3><p>No section of any document you can access matches this search. Try different keywords, or reset the filters on the left.</p></div>';
         return;
     }
     hubResultsList.innerHTML = '';
-    docs.forEach((doc, idx) => {
+    docs.forEach((docGroup, idx) => {
+        const matches = Array.isArray(docGroup.matches) ? docGroup.matches : [];
         const card = document.createElement('div');
         card.className = 'hub-result-card';
-        card.dataset.docId = doc._id;
+        card.dataset.docId = docGroup.documentId;
 
         const pills = [];
-        if (doc.category) pills.push(`<span class="pill hub-pill-cat">${escapeHubHtml(doc.category)}</span>`);
-        if (doc.department) pills.push(`<span class="pill hub-pill-dept">${escapeHubHtml(doc.department)}</span>`);
-        if (doc.branch && doc.branch !== 'All Branches' && doc.branch !== doc.department) pills.push(`<span class="pill hub-pill-branch">${escapeHubHtml(doc.branch)}</span>`);
-        if (doc.semester && doc.semester !== 'All Semesters') pills.push(`<span class="pill hub-pill-sem">Sem ${escapeHubHtml(doc.semester)}</span>`);
-        if (doc.officialDocType) pills.push(`<span class="pill hub-pill-cat">${escapeHubHtml(doc.officialDocType)}</span>`);
-        if (doc.paperType) pills.push(`<span class="pill hub-pill-cat">${escapeHubHtml(doc.paperType)}</span>`);
+        if (docGroup.category) pills.push(`<span class="pill hub-pill-cat">${escapeHubHtml(docGroup.category)}</span>`);
+        if (docGroup.department) pills.push(`<span class="pill hub-pill-dept">${escapeHubHtml(docGroup.department)}</span>`);
+        if (docGroup.branch && docGroup.branch !== 'All Branches' && docGroup.branch !== docGroup.department) pills.push(`<span class="pill hub-pill-branch">${escapeHubHtml(docGroup.branch)}</span>`);
+        if (docGroup.semester && docGroup.semester !== 'All Semesters') pills.push(`<span class="pill hub-pill-sem">Sem ${escapeHubHtml(docGroup.semester)}</span>`);
+        if (docGroup.session) pills.push(`<span class="pill hub-pill-cat">${escapeHubHtml(docGroup.session)}</span>`);
 
-        const sourceText = doc.extractedText || doc.textContent || doc.title || '';
-        const snippetHTML = highlightHubSnippet(sourceText, query);
-        const uploader = doc.uploadedByName || doc.uploadedBy || 'Unknown';
-        const sessionInfo = doc.session || doc.year || '';
-        const sourceLine = [
-            uploader ? `By <strong>${escapeHubHtml(uploader)}</strong>` : '',
-            sessionInfo ? `Session <strong>${escapeHubHtml(sessionInfo)}</strong>` : '',
-            doc.docDate ? `Dated <strong>${escapeHubHtml(doc.docDate)}</strong>` : ''
-        ].filter(Boolean).join(' · ');
-        const fileLink = doc.fileUrl
-            ? `<a href="${escapeHubHtml(doc.fileUrl)}" target="_blank" rel="noopener" class="hub-result-open-link" onclick="event.stopPropagation();"><i class="fa-solid fa-arrow-up-right-from-square"></i> Open File</a>`
-            : '';
+        const matchesHtml = matches.map((match, mIdx) => {
+            const text = String(match.text || '');
+            const isLong = text.length > 360;
+            return `<div class="hub-match-item"><div class="hub-match-head"><span class="hub-match-label">Match ${mIdx + 1}</span><span class="hub-chip hub-chip-page">${escapeHubHtml(getHubPageLabel(match))}</span><span class="hub-chip hub-chip-score">${Number(match.matchScore) || 0}% match</span></div><div class="hub-excerpt-text${isLong ? ' collapsed' : ''}">${highlightHubText(text, getHubTerms(match, query))}</div><div class="hub-match-actions">${isLong ? '<button type="button" class="hub-linkbtn hub-expand-btn">Show more</button>' : ''}<button type="button" class="hub-linkbtn hub-view-btn" data-index="${mIdx}"><i class="fa-solid fa-eye"></i> View Matching Content</button></div></div>`;
+        }).join('');
 
-        card.innerHTML = `
-            <div class="hub-result-title">${idx + 1}. ${escapeHubHtml(doc.title || 'Untitled')}</div>
-            <div class="hub-result-pills">${pills.join('')}</div>
-            <div class="hub-result-snippet">${snippetHTML}</div>
-            <div class="hub-result-footer">
-                <div class="hub-result-source"><i class="fa-solid fa-file-lines"></i><span>${sourceLine || 'Source: <em>unknown</em>'}</span></div>
-                ${fileLink}
-            </div>
-        `;
-        card.addEventListener('click', () => openHubViewer(doc, query, card));
+        const relevance = Number(docGroup.relevance) || 0;
+        card.innerHTML = `<div class="hub-card-head"><div class="hub-result-title">${idx + 1}. ${escapeHubHtml(docGroup.title || 'Untitled')}</div><div class="hub-card-badges"><span class="hub-badge hub-badge-count">${matches.length} match${matches.length !== 1 ? 'es' : ''}</span><span class="hub-badge hub-badge-score">${relevance}% relevance</span></div></div><div class="hub-result-pills">${pills.join('')}</div><div class="hub-match-list">${matchesHtml}</div><div class="hub-result-footer"><button type="button" class="hub-linkbtn hub-collapse-btn"><i class="fa-solid fa-chevron-up"></i> Hide excerpts</button><button type="button" class="hub-result-open-link hub-open-full-btn"><i class="fa-solid fa-arrow-up-right-from-square"></i> Open Full Document</button></div>`;
+
+        card.querySelectorAll('.hub-expand-btn').forEach(btn => {
+            btn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                const box = btn.closest('.hub-match-item').querySelector('.hub-excerpt-text');
+                const collapsed = box.classList.toggle('collapsed');
+                btn.textContent = collapsed ? 'Show more' : 'Show less';
+            });
+        });
+        card.querySelectorAll('.hub-view-btn').forEach(btn => {
+            btn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                openHubViewer(docGroup, query, card, parseInt(btn.dataset.index, 10) || 0);
+            });
+        });
+        const list = card.querySelector('.hub-match-list');
+        const collapseBtn = card.querySelector('.hub-collapse-btn');
+        collapseBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const hidden = list.classList.toggle('hidden');
+            collapseBtn.innerHTML = hidden
+                ? '<i class="fa-solid fa-chevron-down"></i> Show excerpts'
+                : '<i class="fa-solid fa-chevron-up"></i> Hide excerpts';
+        });
+        card.querySelector('.hub-open-full-btn').addEventListener('click', (e) => {
+            e.stopPropagation();
+            openHubOriginal(docGroup.fileUrl);
+        });
         hubResultsList.appendChild(card);
     });
 }
 
-function openHubViewer(doc, query, cardEl) {
+function openHubViewer(docGroup, query, cardEl, focusIndex) {
     if (!hubContentViewer) return;
     if (hubActiveCardEl) hubActiveCardEl.classList.remove('active');
     if (cardEl) { cardEl.classList.add('active'); hubActiveCardEl = cardEl; }
 
-    document.getElementById('hubViewerTitle').textContent = doc.title || 'Untitled';
-    const metaParts = [doc.category, doc.officialDocType, doc.paperType].filter(Boolean);
+    document.getElementById('hubViewerTitle').textContent = docGroup.title || 'Untitled';
+    const metaParts = [docGroup.category, docGroup.session].filter(Boolean);
     document.getElementById('hubViewerMeta').textContent = metaParts.join(' · ') || 'Document';
 
-    document.getElementById('hubSourceDocName').textContent = doc.title || '—';
-    document.getElementById('hubSourceUploader').textContent = doc.uploadedByName || doc.uploadedBy || '—';
-    const deptInfo = [doc.department, doc.branch].filter(Boolean).join(' / ') || '—';
+    document.getElementById('hubSourceDocName').textContent = docGroup.title || '—';
+    const uploaderEl = document.getElementById('hubSourceUploader');
+    if (uploaderEl) uploaderEl.textContent = docGroup.uploadedByName || '—';
+    const deptInfo = [docGroup.department, docGroup.branch].filter(Boolean).join(' / ') || '—';
     document.getElementById('hubSourceDept').textContent = deptInfo;
-    const sessionInfo = [doc.session || doc.year, doc.semester ? `Sem ${doc.semester}` : ''].filter(Boolean).join(' · ') || '—';
+    const sessionInfo = [docGroup.session, docGroup.semester ? `Sem ${docGroup.semester}` : ''].filter(Boolean).join(' · ') || '—';
     document.getElementById('hubSourceSession').textContent = sessionInfo;
 
     const openBtn = document.getElementById('hubOpenFullDocBtn');
     const downloadBtn = document.getElementById('hubDownloadDocBtn');
-    if (doc.fileUrl) {
-        openBtn.href = doc.fileUrl;
-        downloadBtn.href = doc.fileUrl;
-        downloadBtn.setAttribute('download', doc.title || 'document');
+    openBtn.onclick = null;
+
+    if (docGroup.fileUrl) {
+        openBtn.href = docGroup.fileUrl;
+        openBtn.target = '_blank';
+        openBtn.rel = 'noopener';
+        downloadBtn.href = docGroup.fileUrl;
+        downloadBtn.setAttribute('download', docGroup.title || 'document');
         openBtn.style.opacity = '1';
         openBtn.style.pointerEvents = 'auto';
         downloadBtn.style.opacity = '1';
@@ -353,8 +407,16 @@ function openHubViewer(doc, query, cardEl) {
         downloadBtn.style.pointerEvents = 'none';
     }
 
-    const sourceText = doc.extractedText || doc.textContent || doc.title || '';
-    document.getElementById('hubSnippetContent').innerHTML = highlightHubSnippet(sourceText, query);
+    const matches = Array.isArray(docGroup.matches) ? docGroup.matches : [];
+    const viewerContent = matches.map((match, mIdx) => {
+        const pageUrl = getHubPageUrl(docGroup, match);
+        const goLabel = match.pageNumber > 0 && docGroup.isPdf ? `Go to page ${match.pageNumber} in the original` : 'Open the original document';
+        const goLink = pageUrl
+            ? `<a class="hub-view-go" href="${escapeHubHtml(pageUrl)}" target="_blank" rel="noopener"><i class="fa-solid fa-arrow-up-right-from-square"></i> ${goLabel}</a>`
+            : '';
+        return `<div class="hub-view-block${mIdx === focusIndex ? ' focused' : ''}"><div class="hub-view-head"><span class="hub-match-label">Match ${mIdx + 1} · ${escapeHubHtml(getHubPageLabel(match))}</span><span class="hub-chip hub-chip-score">${Number(match.matchScore) || 0}% match</span></div><div class="hub-view-text">${highlightHubText(match.text, getHubTerms(match, query))}</div>${goLink}</div>`;
+    }).join('');
+    document.getElementById('hubSnippetContent').innerHTML = viewerContent;
 
     hubContentViewer.classList.remove('hidden');
     hubContentViewer.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -2209,7 +2271,7 @@ if (navBrandHome) {
   });
 }
 
-function openPreviewModal(title, fileUrl, docId) {
+function openPreviewModal(title, fileUrl, docId, query) {
   logHistory(title, docId);
   if (!previewModal || !previewContainer || !previewModalTitle) return;
   previewModalTitle.textContent = title;
@@ -2222,11 +2284,17 @@ function openPreviewModal(title, fileUrl, docId) {
     previewContainer.appendChild(pre);
     return;
   }
+  
+  let finalUrl = fileUrl;
+  if (query && (fileUrl.toLowerCase().endsWith('.pdf') || fileUrl.toLowerCase().includes('.pdf?'))) {
+      finalUrl += `#search="${encodeURIComponent(query)}"`;
+  }
+
   const lowerTitle = title.toLowerCase();
   const fileExtension = fileUrl.split('.').pop().toLowerCase().split('?')[0];
   if (lowerTitle.endsWith('.pdf') || fileExtension === 'pdf') {
     const iframe = document.createElement('iframe');
-    iframe.src = fileUrl;
+    iframe.src = finalUrl;
     iframe.style.cssText = 'width:100%;height:70vh;border:none;border-radius:8px;display:block;';
     previewContainer.appendChild(iframe);
   } else if (['png','jpg','jpeg','gif','webp','tiff'].includes(fileExtension) ||
@@ -2332,7 +2400,7 @@ if (searchInput) {
         `;
         row.querySelector('.suggestion-view-btn').addEventListener('click', (e) => {
           e.stopPropagation();
-          openPreviewModal(doc.title, doc.fileUrl, doc._id);
+          openPreviewModal(doc.title, doc.fileUrl, doc._id, query);
         });
         row.addEventListener('click', (e) => {
           if (e.target.closest('.suggestion-action-btn') || e.target.closest('.suggestion-view-btn')) return;
@@ -2531,7 +2599,7 @@ async function renderDocumentCard(doc, container, isPendingView) {
   `;
   container.appendChild(card);
 
-  card.querySelector('.view-btn').addEventListener('click', () => openPreviewModal(doc.title, doc.fileUrl, doc._id));
+  card.querySelector('.view-btn').addEventListener('click', () => openPreviewModal(doc.title, doc.fileUrl, doc._id, searchInput ? searchInput.value.trim() : ''));
   const getBtn = card.querySelector('.get-btn');
   if (getBtn) getBtn.addEventListener('click', () => logHistory(doc.title, doc._id));
   const editBtn = card.querySelector('.edit-btn');
