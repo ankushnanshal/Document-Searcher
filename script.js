@@ -1105,7 +1105,7 @@ function isNotificationPageOpen() {
 }
 
 async function fetchNotifications() {
-  if (!isUserLoggedIn || !authToken) return;
+  if (!hasStaffAccess() || !authToken) return;
   const requestId = ++notificationRequestId;
   const token = authToken;
   const headers = { 'Authorization': `Bearer ${token}` };
@@ -2234,6 +2234,28 @@ if (confirmEditBtn) {
   });
 }
 
+const passwordInput = document.getElementById('password');
+const togglePasswordBtn = document.getElementById('togglePasswordBtn');
+
+function setPasswordVisible(visible) {
+  if (!passwordInput || !togglePasswordBtn) return;
+  passwordInput.type = visible ? 'text' : 'password';
+  togglePasswordBtn.setAttribute('aria-label', visible ? 'Hide password' : 'Show password');
+  togglePasswordBtn.setAttribute('aria-pressed', String(visible));
+  const icon = togglePasswordBtn.querySelector('i');
+  if (icon) icon.className = visible ? 'fa-solid fa-eye-slash' : 'fa-solid fa-eye';
+}
+
+if (togglePasswordBtn && passwordInput) {
+  togglePasswordBtn.addEventListener('click', () => setPasswordVisible(passwordInput.type === 'password'));
+}
+
+if (authModal) {
+  new MutationObserver(() => {
+    if (authModal.classList.contains('hidden')) setPasswordVisible(false);
+  }).observe(authModal, { attributes: true, attributeFilter: ['class'] });
+}
+
 if (closeModalBtn && authModal) {
   closeModalBtn.addEventListener('click', () => authModal.classList.add('hidden'));
 }
@@ -2995,7 +3017,7 @@ function setElementVisible(el, show, displayValue) {
 
 function renderActionButtons() {
   const staff = hasStaffAccess();
-  setElementVisible(document.getElementById('notificationBellBtn'), isUserLoggedIn);
+  setElementVisible(document.getElementById('notificationBellBtn'), staff);
   document.body.classList.toggle('role-student', !staff);
   setElementVisible(document.getElementById('adminActionWrapper'), staff, 'flex');
   setElementVisible(document.getElementById('mainUploadBtn'), staff);

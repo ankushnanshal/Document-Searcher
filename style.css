@@ -2716,3 +2716,40 @@ body.notification-page-open {
     outline: 2px solid #a5b4fc;
     outline-offset: 2px;
 }
+
+.password-field {
+    position: relative;
+}
+
+.input-block .password-field input {
+    padding-right: 48px;
+}
+
+.password-field input::-ms-reveal {
+    display: none;
+}
+
+.password-toggle {
+    position: absolute;
+    top: 50%;
+    right: 6px;
+    transform: translateY(-50%);
+    width: 36px;
+    height: 36px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: none;
+    border: none;
+    border-radius: 8px;
+    color: var(--text-secondary);
+    cursor: pointer;
+}
+
+.password-toggle:hover {
+    color: var(--text-primary);
+}
+
+.password-toggle:focus-visible {
+    outline: 2px solid var(--accent-glow);
+}
