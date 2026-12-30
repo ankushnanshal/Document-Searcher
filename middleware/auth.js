@@ -11,15 +11,15 @@ function authenticateToken(req, res, next) {
   jwt.verify(token, JWT_SECRET, async (err, decoded) => {
     if (err) return res.status(403).json({ message: 'Invalid or expired token.' });
     try {
-      const dbUser = await User.findById(decoded.id).select('email');
+      const dbUser = await User.findById(decoded.id).select('email department branch');
       if (!dbUser) return res.status(401).json({ message: 'User no longer exists.' });
       const access = resolveAccess(dbUser.email);
       req.user = {
         id: dbUser._id.toString(),
         email: dbUser.email,
         role: access.role,
-        department: access.department,
-        branch: access.branch,
+        department: access.role === ROLES.STUDENT ? dbUser.department : access.department,
+        branch: access.role === ROLES.STUDENT ? dbUser.branch : access.branch,
         permissions: access.permissions
       };
       next();

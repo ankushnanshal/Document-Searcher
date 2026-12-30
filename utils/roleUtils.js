@@ -86,7 +86,10 @@ function canApproveRole(approverRole, submitterRole) {
 }
 
 async function syncUserAccess(user) {
-  const access = resolveAccess(user.email);
+  const resolved = resolveAccess(user.email);
+  const access = resolved.role === ROLES.STUDENT
+    ? { ...resolved, department: user.department || getDepartmentFromBranch(user.branch), branch: user.branch || null }
+    : resolved;
   const samePerms = Array.isArray(user.permissions) &&
     user.permissions.length === access.permissions.length &&
     access.permissions.every(p => user.permissions.includes(p));

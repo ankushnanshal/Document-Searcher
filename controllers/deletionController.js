@@ -8,7 +8,13 @@ const { DeletionRequest } = require("../models/DeletionRequest");
 const env = require("../config/env");
 const { DIRECT_DELETE_ROLES, REQUEST_DELETE_ROLES, COLLEGE_WIDE_ROLES } = require("../config/constants");
 const { getRoleDisplay } = require("../utils/roleUtils");
-const { createNotification } = require("../services/notificationService");
+const { userCanAccessResource } = require("../utils/roleUtils");
+const {
+  isAssignedApprover,
+  notifyDocumentDeleted,
+  notifyDeletionRequested,
+  notifyDeletionClosed
+} = require("../services/notificationService");
 
 async function createDeletionRequest(req, res) {
   try {
@@ -19,6 +25,10 @@ async function createDeletionRequest(req, res) {
 
     const doc = await Document.findById(resourceId);
     if (!doc) return res.status(404).json({ message: "Resource not found." });
+
+    if (!userCanAccessResource(req.user, doc)) {
+      return res.status(403).json({ message: "Access denied. You cannot access this resource." });
+    }
 
     const userRole = req.user.role;
     const isDirectDelete = DIRECT_DELETE_ROLES.includes(userRole);
@@ -53,6 +63,13 @@ async function createDeletionRequest(req, res) {
       finalTargetAuthority = doc.uploadedBy;
     }
 
+    if (finalRequestType === "HIGHER_AUTHORITY_APPROVAL" && !COLLEGE_WIDE_ROLES.includes(finalTargetAuthority)) {
+      return res.status(400).json({ message: "Select a valid higher authority." });
+    }
+    if (!["UPLOADER_APPROVAL", "HIGHER_AUTHORITY_APPROVAL"].includes(finalRequestType)) {
+      return res.status(400).json({ message: "Invalid request type." });
+    }
+
     const request = new DeletionRequest({
       resourceId: doc._id,
       resourceName: doc.title,
@@ -68,16 +85,7 @@ async function createDeletionRequest(req, res) {
     });
     await request.save();
 
-    await createNotification(
-      finalTargetAuthority,
-      req.user.email,
-      requesterName,
-      "DELETION_REQUEST",
-      "Deletion Request",
-      `${requesterName} (${getRoleDisplay(userRole)}) has requested deletion of "${doc.title}". Reason: ${comment.trim()}`,
-      doc._id,
-      request._id
-    );
+    await notifyDeletionRequested(req.user, request);
 
     res.status(201).json({ message: "Deletion request sent successfully.", request });
   } catch (error) {
@@ -85,13 +93,15 @@ async function createDeletionRequest(req, res) {
   }
 }
 
+function incomingFilter(user) {
+  const targets = [user.email.toLowerCase()];
+  if (COLLEGE_WIDE_ROLES.includes(user.role)) targets.push(user.role);
+  return { targetAuthority: { $in: targets }, status: "pending" };
+}
+
 async function getIncomingRequests(req, res) {
   try {
-    const userEmail = req.user.email.toLowerCase();
-    const requests = await DeletionRequest.find({
-      targetAuthority: userEmail,
-      status: "pending"
-    }).sort({ createdAt: -1 });
+    const requests = await DeletionRequest.find(incomingFilter(req.user)).sort({ createdAt: -1 });
     res.status(200).json(requests);
   } catch (error) {
     res.status(500).json({ message: "Server error while fetching incoming requests." });
@@ -112,11 +122,7 @@ async function getOutgoingRequests(req, res) {
 
 async function getPendingCount(req, res) {
   try {
-    const userEmail = req.user.email.toLowerCase();
-    const count = await DeletionRequest.countDocuments({
-      targetAuthority: userEmail,
-      status: "pending"
-    });
+    const count = await DeletionRequest.countDocuments(incomingFilter(req.user));
     res.status(200).json({ count });
   } catch (error) {
     res.status(500).json({ message: "Server error while fetching count." });
@@ -130,8 +136,7 @@ async function approveRequest(req, res) {
     if (!request) return res.status(404).json({ message: "Request not found." });
     if (request.status !== "pending") return res.status(400).json({ message: "Request already processed." });
 
-    const userEmail = req.user.email.toLowerCase();
-    if (request.targetAuthority.toLowerCase() !== userEmail) {
+    if (!isAssignedApprover(req.user, request)) {
       return res.status(403).json({ message: "Access denied. This request is not for you." });
     }
 
@@ -142,6 +147,7 @@ async function approveRequest(req, res) {
       request.respondedBy = req.user.email;
       request.respondedAt = new Date();
       await request.save();
+      await notifyDeletionClosed(req.user, request, "approved");
       return res.status(200).json({ message: "Request approved. Resource was already deleted." });
     }
 
@@ -176,16 +182,12 @@ async function approveRequest(req, res) {
     request.respondedAt = new Date();
     await request.save();
 
-    await createNotification(
-      request.requestedBy,
-      req.user.email,
-      approverName,
-      "DELETION_APPROVED",
-      "Deletion Request Approved",
-      `Your deletion request for "${request.resourceName}" has been approved by ${approverName}.`,
-      request.resourceId,
-      request._id
-    );
+    await notifyDeletionClosed(req.user, request, "approved");
+    const others = await DeletionRequest.find({ resourceId: doc._id, status: "pending" }).select("requestedBy").lean();
+    await notifyDocumentDeleted(req.user, doc, request.comment, {
+      requesters: others.map(r => r.requestedBy),
+      skip: [request.requestedBy, request.originalUploader]
+    });
 
     res.status(200).json({ message: "Request approved and resource deleted.", request });
   } catch (error) {
@@ -200,8 +202,7 @@ async function rejectRequest(req, res) {
     if (!request) return res.status(404).json({ message: "Request not found." });
     if (request.status !== "pending") return res.status(400).json({ message: "Request already processed." });
 
-    const userEmail = req.user.email.toLowerCase();
-    if (request.targetAuthority.toLowerCase() !== userEmail) {
+    if (!isAssignedApprover(req.user, request)) {
       return res.status(403).json({ message: "Access denied. This request is not for you." });
     }
 
@@ -214,16 +215,7 @@ async function rejectRequest(req, res) {
     request.respondedAt = new Date();
     await request.save();
 
-    await createNotification(
-      request.requestedBy,
-      req.user.email,
-      rejecterName,
-      "DELETION_REJECTED",
-      "Deletion Request Rejected",
-      `Your deletion request for "${request.resourceName}" has been rejected by ${rejecterName}. Comment: ${responseComment || "No reason provided."}`,
-      request.resourceId,
-      request._id
-    );
+    await notifyDeletionClosed(req.user, request, "rejected");
 
     res.status(200).json({ message: "Request rejected.", request });
   } catch (error) {
@@ -243,6 +235,7 @@ async function cancelRequest(req, res) {
     request.respondedBy = req.user.email;
     request.respondedAt = new Date();
     await request.save();
+    await notifyDeletionClosed(req.user, request, "cancelled");
     res.status(200).json({ message: "Request cancelled.", request });
   } catch (error) {
     res.status(500).json({ message: "Server error while cancelling request." });

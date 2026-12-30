@@ -26,12 +26,12 @@
                     <button id="mainUploadBtn" class="primary-upload-trigger">
                         <i class="fa-solid fa-cloud-arrow-up"></i> Upload
                     </button>
-                    <button id="notificationBellBtn" class="primary-upload-trigger" style="background: linear-gradient(135deg, #6366f1, #4f46e5); position: relative;">
-                        <i class="fa-solid fa-bell"></i>
-                        <span id="notificationBellBadge" style="position: absolute; top: -6px; right: -6px; background: #ef4444; color: white; font-size: 0.65rem; font-weight: 700; min-width: 18px; height: 18px; border-radius: 9px; display: none; align-items: center; justify-content: center; padding: 0 5px;">0</span>
-                    </button>
                 </div>
 
+                <button id="notificationBellBtn" class="primary-upload-trigger hidden" style="background: linear-gradient(135deg, #6366f1, #4f46e5); position: relative;">
+                    <i class="fa-solid fa-bell"></i>
+                    <span id="notificationBellBadge" style="position: absolute; top: -6px; right: -6px; background: #ef4444; color: white; font-size: 0.65rem; font-weight: 700; min-width: 18px; height: 18px; border-radius: 9px; display: none; align-items: center; justify-content: center; padding: 0 5px;">0</span>
+                </button>
                 <button id="searchHubNavBtn" class="search-hub-nav-btn">
                     <i class="fa-solid fa-magnifying-glass"></i> Search Hub
                 </button>
@@ -341,10 +341,12 @@
             <div class="notification-tabs" id="notificationTabs">
                 <button class="notification-tab active" data-tab="all"><i class="fa-solid fa-layer-group"></i> All Notifications</button>
                 <button class="notification-tab" data-tab="unread"><i class="fa-solid fa-envelope"></i> Unread</button>
+                <button class="notification-tab" data-tab="uploads"><i class="fa-solid fa-cloud-arrow-up"></i> Uploads</button>
+                <button class="notification-tab" data-tab="updates"><i class="fa-solid fa-pen"></i> Updates</button>
                 <button class="notification-tab" data-tab="deletion_requests"><i class="fa-solid fa-file-circle-minus"></i> Deletion Requests</button>
                 <button class="notification-tab" data-tab="approved"><i class="fa-solid fa-circle-check"></i> Approved</button>
                 <button class="notification-tab" data-tab="rejected"><i class="fa-solid fa-circle-xmark"></i> Rejected</button>
-                <button class="notification-tab" data-tab="deleted"><i class="fa-solid fa-trash-can"></i> Deleted Documents</button>
+                <button class="notification-tab" data-tab="deleted"><i class="fa-solid fa-trash-can"></i> Deletions</button>
             </div>
             <div class="notification-page-body">
                 <div id="notificationList" class="notification-list">

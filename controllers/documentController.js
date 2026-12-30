@@ -5,7 +5,14 @@ const { Chunk } = require("../models/Chunk");
 const { User } = require("../models/User");
 const { DeletionAudit } = require("../models/DeletionAudit");
 const env = require("../config/env");
-const { createNotification } = require("../services/notificationService");
+const { DeletionRequest } = require("../models/DeletionRequest");
+const {
+  notifyDocumentAdded,
+  notifyDocumentApproved,
+  notifyDocumentRejected,
+  notifyDocumentUpdated,
+  notifyDocumentDeleted
+} = require("../services/notificationService");
 const {
   ROLES,
   DEPARTMENTS,
@@ -53,6 +60,8 @@ const { generateEmbedding } = require("../utils/aiUtils");
 const { chunkDocument, embedDocumentChunks, buildIndexedDocument } = require("../services/indexingService");
 const { extractFileContent, extractPdfPages } = require("../services/extractionService");
 const { enhancedHybridSearch, fallbackSearch } = require("../services/searchService");
+
+const EDITABLE_FIELDS = ["title", "category", "docDate", "year", "semester", "branch", "paperType", "officialDocType", "session"];
 
 async function uploadDocument(req, res) {
   try {
@@ -163,6 +172,7 @@ async function uploadDocument(req, res) {
         if (embedding && embedding.length > 0) { newDoc.embedding = embedding; await newDoc.save(); }
       }
     } catch (e) {}
+    await notifyDocumentAdded(req.user, newDoc);
     res.status(201).json({
       message: docStatus === "draft" ? "Document saved as draft successfully." : (docStatus === "pending_approval" ? "Document submitted for approval." : "Document uploaded successfully."),
       id: newDoc._id, fileUrl, status: docStatus,
@@ -269,6 +279,7 @@ async function approveDocument(req, res) {
       doc.approvedAt = new Date();
     }
     await doc.save();
+    await notifyDocumentApproved(req.user, doc, comment);
     res.status(200).json({ message: "Document approved successfully.", status: doc.status, approvalStage: doc.approvalStage, currentApprovalIndex: doc.currentApprovalIndex });
   } catch (error) {
     res.status(500).json({ message: "Server error while approving document." });
@@ -304,6 +315,7 @@ async function rejectDocument(req, res) {
     doc.currentApprovalIndex = 0;
     doc.draftCreatedAt = new Date();
     await doc.save();
+    await notifyDocumentRejected(req.user, doc);
     res.status(200).json({ message: "Document rejected. It has been moved to drafts with your feedback.", status: doc.status });
   } catch (error) {
     res.status(500).json({ message: "Server error while rejecting document." });
@@ -354,6 +366,7 @@ async function publishDocument(req, res) {
         if (embeddedChunks.length > 0) await Chunk.insertMany(embeddedChunks);
       }
     }
+    await notifyDocumentAdded(req.user, doc);
     res.status(200).json({ message: "Draft published successfully.", document: doc });
   } catch (error) {
     res.status(500).json({ message: "Server error while publishing draft." });
@@ -379,6 +392,7 @@ async function deleteDraft(req, res) {
     }
     await Chunk.deleteMany({ documentId: doc._id });
     await Document.findByIdAndDelete(req.params.id);
+    await notifyDocumentDeleted(req.user, doc, "Draft deleted");
     res.status(200).json({ message: "Draft deleted successfully." });
   } catch (error) {
     res.status(500).json({ message: "Server error while deleting draft." });
@@ -411,6 +425,7 @@ async function updateDraft(req, res) {
     if (!isCollegeWideRole(req.user) && doc.department !== req.user.department) {
       return res.status(403).json({ message: "Access denied." });
     }
+    const before = JSON.stringify(EDITABLE_FIELDS.map(field => doc[field] || ""));
     if (title !== undefined && title !== doc.title) {
       doc.title = title;
       const lang = detectLanguage(title);
@@ -433,6 +448,7 @@ async function updateDraft(req, res) {
     if (paperType !== undefined) doc.paperType = paperType;
     if (officialDocType !== undefined) doc.officialDocType = officialDocType;
     if (session !== undefined) doc.session = session;
+    const changed = before !== JSON.stringify(EDITABLE_FIELDS.map(field => doc[field] || ""));
     const metaBlob = [doc.title, doc.officialDocType, doc.paperType, doc.category, doc.storageName, doc.year, doc.semester, doc.branch, doc.session, doc.department].filter(Boolean).join(' ');
     if (doc.extractedText) {
       doc.extractedTextRomanized = romanizeHindi(doc.extractedText);
@@ -457,6 +473,7 @@ async function updateDraft(req, res) {
       const embeddedChunks = await embedDocumentChunks(doc, textChunks, metadata);
       if (embeddedChunks.length > 0) await Chunk.insertMany(embeddedChunks);
     }
+    if (changed) await notifyDocumentUpdated(req.user, doc);
     res.status(200).json({ message: "Draft updated successfully.", doc });
   } catch (error) {
     res.status(500).json({ message: "Server error while updating draft." });
@@ -910,6 +927,7 @@ async function updateDocument(req, res) {
     if (!isCollegeWideRole(req.user) && doc.department !== req.user.department) {
       return res.status(403).json({ message: "Access denied. You can only update documents from your department." });
     }
+    const before = JSON.stringify(EDITABLE_FIELDS.map(field => doc[field] || ""));
     if (title !== undefined && title !== doc.title) {
       doc.title = title;
       const lang = detectLanguage(title);
@@ -936,6 +954,7 @@ async function updateDocument(req, res) {
     if (paperType !== undefined) doc.paperType = paperType;
     if (officialDocType !== undefined) doc.officialDocType = officialDocType;
     if (session !== undefined) doc.session = session;
+    const changed = before !== JSON.stringify(EDITABLE_FIELDS.map(field => doc[field] || ""));
     const metaBlob = [doc.title, doc.officialDocType, doc.paperType, doc.category, doc.storageName, doc.year, doc.semester, doc.branch, doc.session, doc.department].filter(Boolean).join(' ');
     if (doc.extractedText) {
       doc.extractedTextRomanized = romanizeHindi(doc.extractedText);
@@ -960,6 +979,7 @@ async function updateDocument(req, res) {
       const embeddedChunks = await embedDocumentChunks(doc, textChunks, metadata);
       if (embeddedChunks.length > 0) await Chunk.insertMany(embeddedChunks);
     }
+    if (changed) await notifyDocumentUpdated(req.user, doc);
     res.status(200).json({ message: "Document updated successfully.", doc });
   } catch (error) {
     res.status(500).json({ message: "Server error while updating document." });
@@ -1008,18 +1028,8 @@ async function deleteDocument(req, res) {
     await Chunk.deleteMany({ documentId: doc._id });
     await Document.findByIdAndDelete(req.params.id);
 
-    if (doc.uploadedBy && !isOwner) {
-      await createNotification(
-        doc.uploadedBy,
-        req.user.email,
-        deleterName,
-        "DOCUMENT_DELETED",
-        "Your Document Was Deleted",
-        `${deleterName} deleted "${doc.title}". Reason: ${reason.trim()}`,
-        doc._id,
-        null
-      );
-    }
+    const pending = await DeletionRequest.find({ resourceId: doc._id, status: "pending" }).select("requestedBy").lean();
+    await notifyDocumentDeleted(req.user, doc, reason.trim(), { requesters: pending.map(r => r.requestedBy) });
 
     res.status(200).json({ message: "Resource removed successfully." });
   } catch (error) {

@@ -1079,15 +1079,21 @@ const NOTIFICATION_STATUS = {
   rejected: { label: 'Rejected', color: '#dc2626', icon: 'fa-circle-xmark' },
   cancelled: { label: 'Cancelled', color: '#64748b', icon: 'fa-ban' },
   deleted: { label: 'Deleted', color: '#e11d48', icon: 'fa-trash-can' },
+  awaiting: { label: 'Awaiting approval', color: '#d97706', icon: 'fa-hourglass-half' },
+  published: { label: 'Published', color: '#0284c7', icon: 'fa-cloud-arrow-up' },
+  updated: { label: 'Updated', color: '#7c3aed', icon: 'fa-pen' },
+  draft: { label: 'Draft', color: '#64748b', icon: 'fa-file-pen' },
   info: { label: 'Info', color: '#4f46e5', icon: 'fa-circle-info' }
 };
 
 const NOTIFICATION_EMPTY = {
   all: ['No notifications', 'Document activity that involves you will appear here.'],
   unread: ['No unread notifications', 'You are all caught up.'],
+  uploads: ['No uploads', 'New documents that concern you will appear here.'],
+  updates: ['No updates', 'Changes to documents that concern you will appear here.'],
   deletion_requests: ['No deletion requests', 'Deletion requests you send or receive will appear here.'],
-  approved: ['No approved requests', 'Approved deletion requests will appear here.'],
-  rejected: ['No rejected requests', 'Rejected deletion requests will appear here.'],
+  approved: ['Nothing approved yet', 'Approved documents and deletion requests will appear here.'],
+  rejected: ['Nothing rejected', 'Rejected documents and deletion requests will appear here.'],
   deleted: ['No deleted documents', 'Deleted documents that involve you will appear here.']
 };
 
@@ -1140,6 +1146,8 @@ function updateNotificationBadge(count) {
 
 function matchesNotificationTab(item, tab) {
   if (tab === 'unread') return !item.isRead;
+  if (tab === 'uploads') return item.type === 'DOCUMENT_UPLOADED' || item.type === 'DOCUMENT_SUBMITTED';
+  if (tab === 'updates') return item.type === 'DOCUMENT_UPDATED';
   if (tab === 'deletion_requests') return item.isDeletionRequest;
   if (tab === 'approved') return item.status === 'approved';
   if (tab === 'rejected') return item.status === 'rejected';
@@ -1184,12 +1192,14 @@ function buildNotificationCard(item) {
     </div>
     <div class="notification-card-meta-grid">
       ${buildNotificationMeta('fa-file-lines', 'Document', item.documentName || 'Not available')}
-      ${buildNotificationMeta('fa-user', 'Action by', item.actorName || 'Not available')}
+      ${buildNotificationMeta('fa-user', 'Action by', item.actorName ? `${item.actorName}${item.actorRole ? ` (${item.actorRole})` : ''}` : 'Not available')}
+      ${item.requesterName ? buildNotificationMeta('fa-paper-plane', 'Requested by', item.requesterName) : ''}
       ${buildNotificationMeta('fa-clock', 'Date and time', formatNotificationDate(item.createdAt))}
     </div>
     ${item.message ? `<p class="notification-message">${escapeHubHtml(item.message)}</p>` : ''}
     ${buildNotificationBlock('reason', 'Reason for deletion', item.reason)}
     ${buildNotificationBlock('remark', 'Approval or rejection remarks', item.remark)}
+    ${item.recipients && item.recipients.length ? `<p class="notification-message">Sent to: ${escapeHubHtml(item.recipients.join(', '))}</p>` : ''}
     ${item.isRead ? '' : `<div class="notification-card-footer">
       <button type="button" class="notification-mark-read-btn" data-id="${escapeHubHtml(item._id)}"><i class="fa-solid fa-check"></i> Mark as Read</button>
     </div>`}
@@ -2985,6 +2995,7 @@ function setElementVisible(el, show, displayValue) {
 
 function renderActionButtons() {
   const staff = hasStaffAccess();
+  setElementVisible(document.getElementById('notificationBellBtn'), isUserLoggedIn);
   document.body.classList.toggle('role-student', !staff);
   setElementVisible(document.getElementById('adminActionWrapper'), staff, 'flex');
   setElementVisible(document.getElementById('mainUploadBtn'), staff);
