@@ -1066,45 +1066,290 @@ function updateRequestTabBadge(count) {
   }
 }
 
+let notificationItems = [];
+let notificationActiveTab = 'all';
+let notificationRequestId = 0;
+let notificationLoadState = 'idle';
+let notificationUnreadTotal = 0;
+let notificationLastFocus = null;
+
+const NOTIFICATION_STATUS = {
+  pending: { label: 'Pending', color: '#d97706', icon: 'fa-hourglass-half' },
+  approved: { label: 'Approved', color: '#059669', icon: 'fa-circle-check' },
+  rejected: { label: 'Rejected', color: '#dc2626', icon: 'fa-circle-xmark' },
+  cancelled: { label: 'Cancelled', color: '#64748b', icon: 'fa-ban' },
+  deleted: { label: 'Deleted', color: '#e11d48', icon: 'fa-trash-can' },
+  info: { label: 'Info', color: '#4f46e5', icon: 'fa-circle-info' }
+};
+
+const NOTIFICATION_EMPTY = {
+  all: ['No notifications', 'Document activity that involves you will appear here.'],
+  unread: ['No unread notifications', 'You are all caught up.'],
+  deletion_requests: ['No deletion requests', 'Deletion requests you send or receive will appear here.'],
+  approved: ['No approved requests', 'Approved deletion requests will appear here.'],
+  rejected: ['No rejected requests', 'Rejected deletion requests will appear here.'],
+  deleted: ['No deleted documents', 'Deleted documents that involve you will appear here.']
+};
+
+const notificationPageView = document.getElementById('notificationPageView');
+const notificationList = document.getElementById('notificationList');
+
+function isNotificationPageOpen() {
+  return Boolean(notificationPageView) && !notificationPageView.classList.contains('hidden');
+}
+
 async function fetchNotifications() {
-  if (!isUserLoggedIn) return;
+  if (!isUserLoggedIn || !authToken) return;
+  const requestId = ++notificationRequestId;
+  const token = authToken;
+  const headers = { 'Authorization': `Bearer ${token}` };
   try {
-    const response = await fetch(`${API_URL}/notifications`, {
-      headers: { 'Authorization': `Bearer ${authToken}` }
-    });
-    if (response.ok) {
-      await response.json();
-      const unreadResp = await fetch(`${API_URL}/notifications/unread-count`, {
-        headers: { 'Authorization': `Bearer ${authToken}` }
-      });
-      if (unreadResp.ok) {
-        const data = await unreadResp.json();
-        updateNotificationBadge(data.count);
-      }
-    }
+    const [listResponse, countResponse] = await Promise.all([
+      fetch(`${API_URL}/notifications`, { headers, cache: 'no-store' }),
+      fetch(`${API_URL}/notifications/unread-count`, { headers, cache: 'no-store' })
+    ]);
+    if (!listResponse.ok || !countResponse.ok) throw new Error('Notification request failed');
+    const items = await listResponse.json();
+    const countData = await countResponse.json();
+    if (requestId !== notificationRequestId || token !== authToken) return;
+    const changed = notificationLoadState !== 'ready' || JSON.stringify(items) !== JSON.stringify(notificationItems);
+    notificationItems = Array.isArray(items) ? items : [];
+    notificationLoadState = 'ready';
+    updateNotificationBadge(countData.count);
+    if (changed) renderNotifications();
   } catch (e) {
     console.error("Error fetching notifications:", e);
+    if (requestId !== notificationRequestId || notificationLoadState === 'ready') return;
+    notificationLoadState = 'error';
+    renderNotifications();
   }
 }
 
 function updateNotificationBadge(count) {
-  let badge = document.getElementById('notificationBadge');
-  const wrapper = profileMenuBtn || document.querySelector('.auth-wrapper');
-  if (!wrapper) return;
-  if (count > 0) {
-    if (!badge) {
-      badge = document.createElement('div');
-      badge.id = 'notificationBadge';
-      badge.style.cssText = 'position: absolute; top: -6px; right: -6px; background: #ef4444; color: white; font-size: 0.65rem; font-weight: 700; min-width: 18px; height: 18px; border-radius: 9px; display: flex; align-items: center; justify-content: center; padding: 0 5px; z-index: 10;';
-      wrapper.style.position = 'relative';
-      wrapper.appendChild(badge);
-    }
-    badge.textContent = count > 99 ? '99+' : count;
-    badge.style.display = 'flex';
-  } else if (badge) {
-    badge.style.display = 'none';
+  notificationUnreadTotal = Number(count) || 0;
+  const badge = document.getElementById('notificationBellBadge');
+  if (badge) {
+    badge.textContent = notificationUnreadTotal > 99 ? '99+' : notificationUnreadTotal;
+    badge.style.display = notificationUnreadTotal > 0 ? 'flex' : 'none';
+  }
+  const pill = document.getElementById('notificationUnreadCount');
+  if (pill) pill.textContent = `${notificationUnreadTotal} unread`;
+  const markAll = document.getElementById('notificationMarkAllReadBtn');
+  if (markAll) markAll.disabled = notificationUnreadTotal === 0;
+}
+
+function matchesNotificationTab(item, tab) {
+  if (tab === 'unread') return !item.isRead;
+  if (tab === 'deletion_requests') return item.isDeletionRequest;
+  if (tab === 'approved') return item.status === 'approved';
+  if (tab === 'rejected') return item.status === 'rejected';
+  if (tab === 'deleted') return item.isDeleted;
+  return true;
+}
+
+function formatNotificationDate(value) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return 'Not available';
+  return date.toLocaleString(undefined, { day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit' });
+}
+
+function buildNotificationMeta(icon, label, value) {
+  return `<div class="notification-meta-item">
+    <i class="fa-solid ${icon}"></i>
+    <div>
+      <span class="notification-meta-label">${label}</span>
+      <span class="notification-meta-value">${escapeHubHtml(value)}</span>
+    </div>
+  </div>`;
+}
+
+function buildNotificationBlock(type, label, value) {
+  if (!value) return '';
+  return `<div class="notification-${type}-block">
+    <span class="notification-${type}-label">${label}</span>
+    <p class="notification-${type}-text">${escapeHubHtml(value)}</p>
+  </div>`;
+}
+
+function buildNotificationCard(item) {
+  const status = NOTIFICATION_STATUS[item.status] || NOTIFICATION_STATUS.info;
+  return `<article class="notification-card ${item.isRead ? 'read' : 'unread'}">
+    <div class="notification-card-top">
+      <div class="notification-card-title-row">
+        <span class="notification-dot" style="background: ${status.color}; color: ${status.color};"></span>
+        <h3 class="notification-card-title">${escapeHubHtml(item.title)}</h3>
+        ${item.isRead ? '' : '<span class="notification-unread-tag">New</span>'}
+      </div>
+      <span class="notification-status-pill" style="background: ${status.color};"><i class="fa-solid ${status.icon}"></i> ${status.label}</span>
+    </div>
+    <div class="notification-card-meta-grid">
+      ${buildNotificationMeta('fa-file-lines', 'Document', item.documentName || 'Not available')}
+      ${buildNotificationMeta('fa-user', 'Action by', item.actorName || 'Not available')}
+      ${buildNotificationMeta('fa-clock', 'Date and time', formatNotificationDate(item.createdAt))}
+    </div>
+    ${item.message ? `<p class="notification-message">${escapeHubHtml(item.message)}</p>` : ''}
+    ${buildNotificationBlock('reason', 'Reason for deletion', item.reason)}
+    ${buildNotificationBlock('remark', 'Approval or rejection remarks', item.remark)}
+    ${item.isRead ? '' : `<div class="notification-card-footer">
+      <button type="button" class="notification-mark-read-btn" data-id="${escapeHubHtml(item._id)}"><i class="fa-solid fa-check"></i> Mark as Read</button>
+    </div>`}
+  </article>`;
+}
+
+function buildNotificationEmpty(icon, title, text, retry) {
+  return `<div class="notification-empty-state">
+    <i class="fa-solid ${icon}" style="font-size: 2.5rem; opacity: 0.4;"></i>
+    <h3>${title}</h3>
+    <p>${text}</p>
+    ${retry ? '<button type="button" class="notification-mark-read-btn notification-retry-btn">Try again</button>' : ''}
+  </div>`;
+}
+
+function renderNotifications() {
+  if (!notificationList) return;
+  if (notificationLoadState === 'error') {
+    notificationList.innerHTML = buildNotificationEmpty('fa-triangle-exclamation', 'Notifications did not load', 'Check that the server is running, then try again.', true);
+    return;
+  }
+  if (notificationLoadState !== 'ready') {
+    notificationList.innerHTML = buildNotificationEmpty('fa-spinner fa-spin', 'Loading notifications', 'Please wait.', false);
+    return;
+  }
+  const visible = notificationItems.filter(item => matchesNotificationTab(item, notificationActiveTab));
+  if (visible.length === 0) {
+    const [title, text] = NOTIFICATION_EMPTY[notificationActiveTab] || NOTIFICATION_EMPTY.all;
+    notificationList.innerHTML = buildNotificationEmpty('fa-bell-slash', title, text, false);
+    return;
+  }
+  notificationList.innerHTML = visible.map(buildNotificationCard).join('');
+}
+
+async function postNotificationUpdate(path) {
+  const response = await fetch(`${API_URL}/notifications/${path}`, {
+    method: 'POST',
+    headers: { 'Authorization': `Bearer ${authToken}` }
+  });
+  if (!response.ok) throw new Error('Notification update failed');
+}
+
+async function markNotificationRead(id, button) {
+  button.disabled = true;
+  try {
+    await postNotificationUpdate(`${encodeURIComponent(id)}/read`);
+    notificationRequestId++;
+    notificationItems = notificationItems.map(item => item._id === id ? { ...item, isRead: true } : item);
+    updateNotificationBadge(Math.max(0, notificationUnreadTotal - 1));
+    renderNotifications();
+    fetchNotifications();
+  } catch (e) {
+    button.disabled = false;
+    showNotification("Could not mark the notification as read.", "error");
   }
 }
+
+async function markAllNotificationsRead(button) {
+  button.disabled = true;
+  try {
+    await postNotificationUpdate('read-all');
+    notificationRequestId++;
+    notificationItems = notificationItems.map(item => ({ ...item, isRead: true }));
+    updateNotificationBadge(0);
+    renderNotifications();
+    fetchNotifications();
+  } catch (e) {
+    button.disabled = false;
+    showNotification("Could not mark all notifications as read.", "error");
+  }
+}
+
+function openNotificationPage() {
+  if (!notificationPageView || isNotificationPageOpen()) return;
+  notificationLastFocus = document.activeElement;
+  if (authDropdown) authDropdown.classList.add('hidden');
+  notificationPageView.classList.remove('hidden');
+  document.body.classList.add('notification-page-open');
+  notificationPageView.scrollTop = 0;
+  window.history.pushState({ notificationPage: true }, '');
+  if (notificationLoadState === 'error') notificationLoadState = 'idle';
+  renderNotifications();
+  fetchNotifications();
+  const backButton = document.getElementById('notificationBackBtn');
+  if (backButton) backButton.focus({ preventScroll: true });
+}
+
+function hideNotificationPage() {
+  if (!isNotificationPageOpen()) return;
+  notificationPageView.classList.add('hidden');
+  document.body.classList.remove('notification-page-open');
+  if (notificationLastFocus) notificationLastFocus.focus({ preventScroll: true });
+}
+
+function closeNotificationPage() {
+  if (window.history.state && window.history.state.notificationPage) {
+    window.history.back();
+  } else {
+    hideNotificationPage();
+  }
+}
+
+function resetNotifications() {
+  notificationRequestId++;
+  notificationItems = [];
+  notificationLoadState = 'idle';
+  notificationActiveTab = 'all';
+  document.querySelectorAll('.notification-tab').forEach(tab => tab.classList.toggle('active', tab.dataset.tab === 'all'));
+  updateNotificationBadge(0);
+  closeNotificationPage();
+}
+
+function setupNotificationPage() {
+  const bell = document.getElementById('notificationBellBtn');
+  const backButton = document.getElementById('notificationBackBtn');
+  const tabs = document.getElementById('notificationTabs');
+  const markAll = document.getElementById('notificationMarkAllReadBtn');
+  if (bell) {
+    bell.setAttribute('aria-label', 'Open notifications');
+    bell.addEventListener('click', openNotificationPage);
+  }
+  if (backButton) backButton.addEventListener('click', closeNotificationPage);
+  if (markAll) markAll.addEventListener('click', () => markAllNotificationsRead(markAll));
+  if (tabs) {
+    tabs.addEventListener('click', (e) => {
+      const tab = e.target.closest('.notification-tab');
+      if (!tab) return;
+      notificationActiveTab = tab.dataset.tab;
+      tabs.querySelectorAll('.notification-tab').forEach(t => t.classList.toggle('active', t === tab));
+      renderNotifications();
+    });
+  }
+  if (notificationList) {
+    notificationList.addEventListener('click', (e) => {
+      if (e.target.closest('.notification-retry-btn')) {
+        notificationLoadState = 'idle';
+        renderNotifications();
+        fetchNotifications();
+        return;
+      }
+      const button = e.target.closest('.notification-mark-read-btn');
+      if (button) markNotificationRead(button.dataset.id, button);
+    });
+  }
+  window.addEventListener('popstate', hideNotificationPage);
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && isNotificationPageOpen()) closeNotificationPage();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) fetchNotifications();
+  });
+  setInterval(() => {
+    if (!document.hidden) fetchNotifications();
+  }, 30000);
+  if (window.history.state && window.history.state.notificationPage) {
+    window.history.replaceState(null, '');
+  }
+}
+
+setupNotificationPage();
 
 if (emailInput && studentFields) {
   const toggleStudentFields = () => {
@@ -1273,7 +1518,7 @@ if (logoutBtn) {
     if (resultsMeta) resultsMeta.classList.remove('hidden');
     removePendingApprovalTab();
     removeDeletionRequestsTab();
-    updateNotificationBadge(0);
+    resetNotifications();
     fetchDocuments();
     renderActionButtons();
     renderDepartmentBranchFilters();

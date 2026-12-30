@@ -15,7 +15,7 @@
         <nav class="navbar">
             <div id="navBrandHome" class="nav-brand">
                 <div class="brand-logo"><i class="fa-solid fa-bolt"></i></div>
-                <span>GradeGuru</span>
+                <span>Document Search</span>
             </div>
             
             <div class="nav-actions">
@@ -323,6 +323,37 @@
                         </div>
                     </div>
                 </main>
+            </div>
+        </div>
+
+        <div id="notificationPageView" class="notification-page-view hidden">
+            <div class="notification-page-header">
+                <button id="notificationBackBtn" class="action-btn-link back-home-btn"><i class="fa-solid fa-arrow-left"></i> Back</button>
+                <div class="notification-page-title-block">
+                    <h1 class="notification-page-title"><i class="fa-solid fa-bell" style="color: #6366f1;"></i> Notifications</h1>
+                    <p class="notification-page-subtitle">All document activity, deletion requests, and approval decisions relevant to you.</p>
+                </div>
+                <div class="notification-page-actions">
+                    <span id="notificationUnreadCount" class="notification-unread-pill">0 unread</span>
+                    <button id="notificationMarkAllReadBtn" class="notification-mark-all-btn"><i class="fa-solid fa-check-double"></i> Mark All as Read</button>
+                </div>
+            </div>
+            <div class="notification-tabs" id="notificationTabs">
+                <button class="notification-tab active" data-tab="all"><i class="fa-solid fa-layer-group"></i> All Notifications</button>
+                <button class="notification-tab" data-tab="unread"><i class="fa-solid fa-envelope"></i> Unread</button>
+                <button class="notification-tab" data-tab="deletion_requests"><i class="fa-solid fa-file-circle-minus"></i> Deletion Requests</button>
+                <button class="notification-tab" data-tab="approved"><i class="fa-solid fa-circle-check"></i> Approved</button>
+                <button class="notification-tab" data-tab="rejected"><i class="fa-solid fa-circle-xmark"></i> Rejected</button>
+                <button class="notification-tab" data-tab="deleted"><i class="fa-solid fa-trash-can"></i> Deleted Documents</button>
+            </div>
+            <div class="notification-page-body">
+                <div id="notificationList" class="notification-list">
+                    <div class="notification-empty-state">
+                        <i class="fa-solid fa-bell-slash" style="font-size: 2.5rem; opacity: 0.4;"></i>
+                        <h3>No notifications</h3>
+                        <p>You're all caught up.</p>
+                    </div>
+                </div>
             </div>
         </div>
     </div>

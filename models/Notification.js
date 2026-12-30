@@ -4,7 +4,7 @@ const notificationSchema = new mongoose.Schema({
   recipient: { type: String, required: true, lowercase: true, trim: true },
   sender: { type: String, default: "" },
   senderName: { type: String, default: "" },
-  type: { type: String, enum: ["DELETION_REQUEST", "DELETION_APPROVED", "DELETION_REJECTED", "INFO"], default: "INFO" },
+  type: { type: String, enum: ["DELETION_REQUEST", "DELETION_APPROVED", "DELETION_REJECTED", "DOCUMENT_DELETED", "INFO"], default: "INFO" },
   title: { type: String, required: true },
   message: { type: String, required: true },
   resourceId: { type: mongoose.Schema.Types.ObjectId, ref: "Document" },

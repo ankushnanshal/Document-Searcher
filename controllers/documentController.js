@@ -5,6 +5,7 @@ const { Chunk } = require("../models/Chunk");
 const { User } = require("../models/User");
 const { DeletionAudit } = require("../models/DeletionAudit");
 const env = require("../config/env");
+const { createNotification } = require("../services/notificationService");
 const {
   ROLES,
   DEPARTMENTS,
@@ -1006,6 +1007,19 @@ async function deleteDocument(req, res) {
     }
     await Chunk.deleteMany({ documentId: doc._id });
     await Document.findByIdAndDelete(req.params.id);
+
+    if (doc.uploadedBy && !isOwner) {
+      await createNotification(
+        doc.uploadedBy,
+        req.user.email,
+        deleterName,
+        "DOCUMENT_DELETED",
+        "Your Document Was Deleted",
+        `${deleterName} deleted "${doc.title}". Reason: ${reason.trim()}`,
+        doc._id,
+        null
+      );
+    }
 
     res.status(200).json({ message: "Resource removed successfully." });
   } catch (error) {
